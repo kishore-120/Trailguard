@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TailGuard simulator</title>
+<style>
+  body { margin: 0; padding: 16px; background: #0e1730; color: #e8ecf5; font: 15px system-ui, sans-serif; }
+  main { max-width: 760px; margin: auto; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  p { margin: 0 0 12px; color: #aeb8cc; }
+  canvas { width: 100%; background: #14213d; border-radius: 8px; display: block; }
+  .controls { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; margin: 12px 0; }
+  button { padding: 8px 18px; border: 0; border-radius: 6px; background: #ffb000; font-weight: 600; cursor: pointer; }
+  .readout { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .readout div { background: #1b2a4d; border-radius: 6px; padding: 8px 10px; }
+  .readout b { display: block; font-size: 20px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>TailGuard simulator</h1>
+  <p>A simulation of the warning logic. No radar or real vehicle data is used.</p>
+  <canvas id="road" width="760" height="240" aria-label="Road with a stopped trolley and an approaching vehicle"></canvas>
+  <div class="controls">
+    <button id="run">Start approach</button>
+    <label>Speed <input type="range" id="speed" min="20" max="100" value="60" step="5"> <span id="speedText">60</span> km/h</label>
+    <label>Vehicle path
+      <select id="path">
+        <option value="behind">Coming from behind</option>
+        <option value="side">Far to one side</option>
+        <option value="away">Driving away</option>
+      </select>
+    </label>
+    <label><input type="checkbox" id="night" checked> Night</label>
+  </div>
+  <div class="readout">
+    <div>Distance <b id="dist">-</b></div>
+    <div>Time to reach <b id="ttr">-</b></div>
+    <div>Warning <b id="level">-</b></div>
+  </div>
+</main>
+
+<script id="logic">
+// Same rules as firmware/tailguard/warning_logic.h
+const CONFIG = { approachingSec: 6.0, urgentSec: 3.5, maxAngleDeg: 10, minSpeedKmh: 5, holdMs: 2000 };
+function levelForTarget(t) {
+  if (!t.approaching) return 1;
+  if (t.speedKmh <= 0 || t.speedKmh < CONFIG.minSpeedKmh) return 1;
+  if (Math.abs(t.angleDeg) > CONFIG.maxAngleDeg) return 1;
+  const seconds = t.distanceM / (t.speedKmh / 3.6);
+  if (seconds <= CONFIG.urgentSec) return 3;
+  if (seconds <= CONFIG.approachingSec) return 2;
+  return 1;
+}
+</script>
+<script>
+const $ = id => document.getElementById(id);
+const ctx = $('road').getContext('2d');
+const NAMES = ['Off (day)', '1: present', '2: approaching', '3: urgent'];
+let distance = null, running = false, held = 1, heldSince = 0, previous = 0;
+
+$('speed').oninput = () => $('speedText').textContent = $('speed').value;
+$('run').onclick = () => {
+  distance = $('path').value === 'away' ? 10 : 120;
+  running = true;
+  held = 1;
+};
+
+function draw(level, now) {
+  const night = $('night').checked;
+  ctx.fillStyle = night ? '#14213d' : '#9cc4e8';
+  ctx.fillRect(0, 0, 760, 240);
+  ctx.fillStyle = '#3a3f4b';
+  ctx.fillRect(0, 140, 760, 70);
+  ctx.fillStyle = '#b8c0cc';
+  ctx.fillRect(40, 118, 110, 45);
+  ctx.fillStyle = '#0b0f19';
+  [65, 125].forEach(x => { ctx.beginPath(); ctx.arc(x, 172, 14, 0, 7); ctx.fill(); });
+
+  const half = [0, 500, 250, 125][level];
+  const lit = level > 0 && Math.floor(now / half) % 2 === 0;
+  if (lit) {
+    ctx.fillStyle = 'rgba(255,176,0,' + [0, .25, .4, .6][level] + ')';
+    ctx.beginPath(); ctx.arc(158, 138, [0, 22, 32, 46][level], 0, 7); ctx.fill();
+  }
+  ctx.fillStyle = lit ? '#ffb000' : '#6b5520';
+  ctx.fillRect(151, 127, 14, 22);
+
+  if (distance !== null) {
+    const x = 165 + distance * 4.6;
+    const y = $('path').value === 'side' ? 196 : 162;
+    ctx.fillStyle = '#e8ecf2';
+    ctx.fillRect(x, y - 20, 34, 16);
+    ctx.fillStyle = '#0b0f19';
+    [x + 6, x + 28].forEach(cx => { ctx.beginPath(); ctx.arc(cx, y, 7, 0, 7); ctx.fill(); });
+  }
+  ctx.fillStyle = night ? '#d5dbe6' : '#14213d';
+  ctx.font = '13px system-ui';
+  [0, 25, 50, 75, 100].forEach(m => ctx.fillText(m + ' m', 158 + m * 4.6, 230));
+}
+
+function frame(now) {
+  const step = Math.min(now - previous, 100) / 1000;
+  previous = now;
+  const speed = Number($('speed').value);
+  const path = $('path').value;
+
+  if (running) {
+    distance += (path === 'away' ? 1 : -1) * speed / 3.6 * step;
+    if (distance <= 0) { distance = 0; running = false; }
+    if (distance > 125) { distance = null; running = false; }
+  }
+
+  let worst = 1;
+  if (running && distance <= 100) {
+    worst = levelForTarget({
+      distanceM: distance, speedKmh: speed,
+      angleDeg: path === 'side' ? 18 : 0, approaching: path !== 'away'
+    });
+  }
+  const current = now - heldSince < CONFIG.holdMs ? held : 1;
+  if (worst > 1 && worst >= current) { held = worst; heldSince = now; }
+  const level = $('night').checked ? (now - heldSince < CONFIG.holdMs ? held : 1) : 0;
+
+  draw(level, now);
+  $('dist').textContent = distance === null ? '-' : distance.toFixed(0) + ' m';
+  $('ttr').textContent = running && path !== 'away' ? (distance / (speed / 3.6)).toFixed(1) + ' s' : '-';
+  $('level').textContent = NAMES[level];
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
